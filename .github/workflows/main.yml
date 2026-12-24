@@ -11,9 +11,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
+      - name: Get on-device AI models
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p app/libs app/src/main/assets/whisper dl
+          gh release download v2.0.4 -R k2-fsa/sherpa-onnx -p '*.aar' -D dl
+          ls dl
+          cp "$(ls dl/*.aar | grep -vE 'rknn|qnn|ascend|axera|axcl|spacemit' | head -n1)" app/libs/sherpa.aar
+          base=https://github.com/k2-fsa/sherpa-onnx/releases/download
+          curl -fL $base/tts-models/sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2 | tar xj
+          curl -fL $base/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2 | tar xj
+          rm -rf sherpa-onnx-pocket-tts-int8-2026-01-26/test_wavs
+          mv sherpa-onnx-pocket-tts-int8-2026-01-26 app/src/main/assets/pocket
+          mv sherpa-onnx-whisper-tiny.en/*.int8.onnx sherpa-onnx-whisper-tiny.en/*tokens.txt app/src/main/assets/whisper/
       - name: Write app source
         run: |
           mkdir -p app/src/main/java/com/example/voiceclone
+          echo "org.gradle.jvmargs=-Xmx4g" > gradle.properties
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -29,18 +44,24 @@ jobs:
               applicationId "com.example.voiceclone"
               minSdk 29
               targetSdk 34
-              versionCode 1
-              versionName "1.0"
+              versionCode 2
+              versionName "2.0"
+              ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
             }
+            androidResources { noCompress "onnx" }
             compileOptions {
               sourceCompatibility JavaVersion.VERSION_17
               targetCompatibility JavaVersion.VERSION_17
             }
           }
+          dependencies {
+            implementation files("libs/sherpa.aar")
+            implementation "org.jetbrains.kotlin:kotlin-stdlib:2.1.20"
+          }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
             <application android:label="Voice Clone" android:allowBackup="false"
                 android:theme="@android:style/Theme.DeviceDefault.DayNight">
               <activity android:name=".MainActivity" android:exported="true"
@@ -56,65 +77,56 @@ jobs:
           cat > app/src/main/java/com/example/voiceclone/MainActivity.java <<'EOF'
           package com.example.voiceclone;
 
+          import android.Manifest;
           import android.app.Activity;
-          import android.content.*;
-          import android.media.MediaPlayer;
-          import android.net.Uri;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.media.*;
           import android.os.Bundle;
-          import android.text.InputType;
-          import android.webkit.MimeTypeMap;
           import android.widget.*;
-          import org.json.JSONObject;
+          import com.k2fsa.sherpa.onnx.*;
           import java.io.*;
-          import java.net.*;
+          import java.security.SecureRandom;
           import java.util.*;
 
           public class MainActivity extends Activity {
             interface Job { String run() throws Exception; }
-            final List<Uri> samples = new ArrayList<>();
-            LinearLayout box;
-            EditText key, name, text;
-            CheckBox consent;
-            TextView status;
-            SharedPreferences prefs;
-            File mp3;
-            MediaPlayer player;
+            static final int RATE = 24000;
+            final float[] take = new float[RATE * 90];
+            volatile boolean recording;
+            volatile int count;
             boolean busy;
+            Thread mic;
+            OfflineTts tts;
+            MediaPlayer player;
+            LinearLayout box;
+            TextView script, status;
+            EditText text;
+            File voice, wav;
 
             @Override protected void onCreate(Bundle b) {
               super.onCreate(b);
-              prefs = getPreferences(MODE_PRIVATE);
-              mp3 = new File(getCacheDir(), "speech.mp3");
+              voice = new File(getFilesDir(), "voice.bin");
+              wav = new File(getCacheDir(), "speech.wav");
               box = new LinearLayout(this);
               box.setOrientation(LinearLayout.VERTICAL);
               box.setPadding(48, 48, 48, 48);
-              key = field("ElevenLabs API key");
-              key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-              key.setText(prefs.getString("key", ""));
-              name = field("Name for this voice");
-              button("1. Pick audio files (1-2 minutes total)", () -> startActivityForResult(
-                  new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                      .setType("audio/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 1));
-              consent = new CheckBox(this);
-              consent.setText("This is my voice, or the speaker gave me permission to clone it.");
-              box.addView(consent);
-              button("2. Clone voice", this::cloneVoice);
-              text = field("Text to speak");
+              button("1. Start recording, then read aloud", this::startRec);
+              script = new TextView(this);
+              script.setTextSize(18);
+              script.setText(newScript());
+              box.addView(script);
+              button("2. Stop and verify", this::stopRec);
+              text = new EditText(this);
+              text.setHint("Text to speak");
+              box.addView(text);
               button("3. Speak", this::speak);
-              button("Save last MP3", this::save);
+              button("Save last WAV", this::save);
               status = new TextView(this);
               box.addView(status);
-              if (prefs.contains("voice")) status.setText("Your last cloned voice is ready.");
-              ScrollView scroll = new ScrollView(this);
-              scroll.addView(box);
-              setContentView(scroll);
-            }
-
-            EditText field(String hint) {
-              EditText e = new EditText(this);
-              e.setHint(hint);
-              box.addView(e);
-              return e;
+              ScrollView s = new ScrollView(this);
+              s.addView(box);
+              setContentView(s);
             }
 
             void button(String label, Runnable action) {
@@ -132,82 +144,151 @@ jobs:
             void background(Job job) {
               if (busy) return;
               busy = true;
-              say("Working...");
+              say("Thinking on your phone...");
               new Thread(() -> {
                 String result;
                 try { result = job.run(); }
-                catch (Exception e) { result = "Error: " + e.getMessage(); }
+                catch (Throwable e) { result = "Error: " + e; }
                 String msg = result;
                 runOnUiThread(() -> { busy = false; say(msg); });
               }).start();
             }
 
-            HttpURLConnection post(String path, String k, String type) throws IOException {
-              HttpURLConnection c = (HttpURLConnection) new URL("https://api.elevenlabs.io/v1/" + path).openConnection();
-              c.setRequestMethod("POST");
-              c.setDoOutput(true);
-              c.setRequestProperty("xi-api-key", k);
-              c.setRequestProperty("Content-Type", type);
-              return c;
+            static String pick(Random r, String list) {
+              String[] w = list.split(" ");
+              return w[r.nextInt(w.length)];
             }
 
-            static void check(HttpURLConnection c) throws IOException {
-              if (c.getResponseCode() < 300) return;
-              InputStream err = c.getErrorStream();
-              throw new IOException(c.getResponseCode() + " " + (err == null ? "" : read(err)));
+            static String newScript() {
+              Random r = new SecureRandom();
+              String colors = "red blue green yellow purple orange silver black white pink";
+              StringBuilder s = new StringBuilder();
+              for (int i = 0; i < 6; i++)
+                s.append("The " + pick(r, colors) + " " + pick(r, "tiger rabbit falcon turtle monkey dolphin badger camel parrot wolf")
+                    + " " + pick(r, "carried painted followed dropped found watched pushed borrowed washed counted")
+                    + " a " + pick(r, colors) + " " + pick(r, "ladder pillow bucket guitar basket candle hammer blanket kettle mirror")
+                    + " near the " + pick(r, "river garden market station library bridge harbor kitchen school forest") + ".\n");
+              return s + "I agree to let this app clone my own voice.";
             }
 
-            static String read(InputStream in) throws IOException {
-              ByteArrayOutputStream out = new ByteArrayOutputStream();
-              copy(in, out);
-              return out.toString("UTF-8");
+            static String[] words(String s) {
+              return s.toLowerCase(Locale.US).replaceAll("[^a-z]+", " ").trim().split(" ");
             }
 
-            static void copy(InputStream in, OutputStream out) throws IOException {
-              byte[] buf = new byte[8192];
-              for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            static int common(String[] x, String[] y) {
+              int[][] d = new int[x.length + 1][y.length + 1];
+              for (int i = 1; i <= x.length; i++)
+                for (int j = 1; j <= y.length; j++)
+                  d[i][j] = x[i - 1].equals(y[j - 1]) ? d[i - 1][j - 1] + 1 : Math.max(d[i - 1][j], d[i][j - 1]);
+              return d[x.length][y.length];
             }
 
-            void cloneVoice() {
-              String k = key.getText().toString().trim(), n = name.getText().toString().trim();
-              if (k.isEmpty() || n.isEmpty() || samples.isEmpty() || !consent.isChecked()) {
-                say("Add your key, a name and audio, and tick the permission box.");
+            void startRec() {
+              if (busy || recording) return;
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 3);
                 return;
               }
-              List<Uri> files = new ArrayList<>(samples);
-              background(() -> {
-                String edge = "----" + System.nanoTime();
-                HttpURLConnection c = post("voices/add", k, "multipart/form-data; boundary=" + edge);
-                c.setChunkedStreamingMode(0);
-                try (OutputStream o = c.getOutputStream()) {
-                  o.write(("--" + edge + "\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n" + n + "\r\n").getBytes("UTF-8"));
-                  for (int i = 0; i < files.size(); i++) {
-                    String mime = getContentResolver().getType(files.get(i));
-                    String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
-                    o.write(("--" + edge + "\r\nContent-Disposition: form-data; name=\"files\"; filename=\"sample" + i + "."
-                        + (ext == null ? "mp3" : ext) + "\"\r\nContent-Type: " + (mime == null ? "audio/mpeg" : mime) + "\r\n\r\n").getBytes("UTF-8"));
-                    try (InputStream in = getContentResolver().openInputStream(files.get(i))) { copy(in, o); }
-                    o.write("\r\n".getBytes());
-                  }
-                  o.write(("--" + edge + "--\r\n").getBytes());
+              AudioRecord r = new AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
+                  AudioFormat.ENCODING_PCM_FLOAT, RATE * 4);
+              if (r.getState() != AudioRecord.STATE_INITIALIZED) { r.release(); say("Mic unavailable."); return; }
+              count = 0;
+              recording = true;
+              r.startRecording();
+              mic = new Thread(() -> {
+                float[] buf = new float[2400];
+                while (recording && count + buf.length <= take.length) {
+                  int n = r.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING);
+                  if (n <= 0) break;
+                  System.arraycopy(buf, 0, take, count, n);
+                  count += n;
                 }
-                check(c);
-                String id = new JSONObject(read(c.getInputStream())).getString("voice_id");
-                prefs.edit().putString("voice", id).putString("key", k).apply();
-                return "Voice cloned. Type something and tap Speak.";
+                r.stop();
+                r.release();
+              });
+              mic.start();
+              say("Recording... read it all, then tap Stop.");
+            }
+
+            void endMic() {
+              recording = false;
+              try { mic.join(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+
+            @Override protected void onPause() {
+              super.onPause();
+              if (recording) { endMic(); say("Recording cancelled."); }
+            }
+
+            // Speech recognition runs on the phone (Whisper), in pieces under 30 seconds.
+            String hear(float[] s) {
+              OfflineRecognizerConfig c = new OfflineRecognizerConfig();
+              OfflineModelConfig m = c.getModelConfig();
+              m.getWhisper().setEncoder("whisper/tiny.en-encoder.int8.onnx");
+              m.getWhisper().setDecoder("whisper/tiny.en-decoder.int8.onnx");
+              m.setTokens("whisper/tiny.en-tokens.txt");
+              m.setModelType("whisper");
+              m.setNumThreads(4);
+              OfflineRecognizer rec = new OfflineRecognizer(getAssets(), c);
+              StringBuilder out = new StringBuilder();
+              for (int i = 0; i < s.length; i += RATE * 28) {
+                OfflineStream st = rec.createStream();
+                st.acceptWaveform(Arrays.copyOfRange(s, i, Math.min(s.length, i + RATE * 28)), RATE);
+                rec.decode(st);
+                out.append(rec.getResult(st).getText()).append(' ');
+                st.release();
+              }
+              rec.release();
+              return out.toString();
+            }
+
+            void stopRec() {
+              if (!recording) return;
+              endMic();
+              float[] all = Arrays.copyOf(take, count);
+              String want = script.getText().toString();
+              background(() -> {
+                if (tts != null) { tts.release(); tts = null; }
+                // The clip used for cloning is checked on its own, so other audio cannot be slipped in.
+                float[] clip = Arrays.copyOf(all, Math.min(all.length, RATE * 10));
+                String[] exp = words(want), full = words(hear(all)), head = words(hear(clip));
+                int whole = 100 * common(exp, full) / Math.max(exp.length, full.length);
+                int start = 100 * common(exp, head) / head.length;
+                runOnUiThread(() -> script.setText(newScript()));
+                if (whole < 80 || start < 80 || head.length < 8)
+                  return "Declined: words didn't match (" + whole + "%). Read the new script.";
+                try (ObjectOutputStream o = new ObjectOutputStream(new FileOutputStream(voice))) { o.writeObject(clip); }
+                return "Verified. Your voice is ready.";
               });
             }
 
+            OfflineTts tts() {
+              if (tts == null) {
+                OfflineTtsConfig c = new OfflineTtsConfig();
+                OfflineTtsPocketModelConfig p = c.getModel().getPocket();
+                p.setLmFlow("pocket/lm_flow.int8.onnx");
+                p.setLmMain("pocket/lm_main.int8.onnx");
+                p.setEncoder("pocket/encoder.onnx");
+                p.setDecoder("pocket/decoder.int8.onnx");
+                p.setTextConditioner("pocket/text_conditioner.onnx");
+                p.setVocabJson("pocket/vocab.json");
+                p.setTokenScoresJson("pocket/token_scores.json");
+                c.getModel().setNumThreads(4);
+                tts = new OfflineTts(getAssets(), c);
+              }
+              return tts;
+            }
+
             void speak() {
-              String k = key.getText().toString().trim(), t = text.getText().toString().trim();
-              String id = prefs.getString("voice", null);
-              if (k.isEmpty() || t.isEmpty() || id == null) { say("Clone a voice first, then add text."); return; }
+              String t = text.getText().toString().trim();
+              if (t.isEmpty() || !voice.exists() || recording) { say("Verify your voice first, then add text."); return; }
               background(() -> {
-                HttpURLConnection c = post("text-to-speech/" + id, k, "application/json");
-                String body = new JSONObject().put("text", t).put("model_id", "eleven_multilingual_v2").toString();
-                try (OutputStream o = c.getOutputStream()) { o.write(body.getBytes("UTF-8")); }
-                check(c);
-                try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(mp3)) { copy(in, o); }
+                GenerationConfig g = new GenerationConfig();
+                try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(voice))) {
+                  g.setReferenceAudio((float[]) in.readObject());
+                }
+                g.setReferenceSampleRate(RATE);
+                if (!tts().generateWithConfig(t, g).save(wav.getPath())) return "Couldn't write the audio.";
                 runOnUiThread(this::play);
                 return "Playing.";
               });
@@ -217,33 +298,26 @@ jobs:
               try {
                 if (player != null) player.release();
                 player = new MediaPlayer();
-                player.setDataSource(mp3.getPath());
+                player.setDataSource(wav.getPath());
                 player.prepare();
                 player.start();
               } catch (IOException e) { say("Couldn't play: " + e.getMessage()); }
             }
 
             void save() {
-              if (!mp3.exists()) { say("Nothing to save yet."); return; }
+              if (!wav.exists()) { say("Nothing to save yet."); return; }
               startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                  .setType("audio/mpeg").putExtra(Intent.EXTRA_TITLE, "speech.mp3"), 2);
+                  .setType("audio/wav").putExtra(Intent.EXTRA_TITLE, "speech.wav"), 2);
             }
 
             @Override protected void onActivityResult(int req, int res, Intent data) {
-              if (res != RESULT_OK || data == null) return;
-              if (req == 1) {
-                samples.clear();
-                ClipData clip = data.getClipData();
-                if (clip == null) samples.add(data.getData());
-                else for (int i = 0; i < clip.getItemCount(); i++) samples.add(clip.getItemAt(i).getUri());
-                say(samples.size() + " file(s) selected.");
-              } else {
-                try (InputStream in = new FileInputStream(mp3);
-                     OutputStream o = getContentResolver().openOutputStream(data.getData())) {
-                  copy(in, o);
-                  say("Saved.");
-                } catch (IOException e) { say("Save failed: " + e.getMessage()); }
-              }
+              if (req != 2 || res != RESULT_OK || data == null) return;
+              try (InputStream in = new FileInputStream(wav);
+                   OutputStream o = getContentResolver().openOutputStream(data.getData())) {
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
+                say("Saved.");
+              } catch (IOException e) { say("Save failed: " + e.getMessage()); }
             }
           }
           EOF
@@ -252,3 +326,4 @@ jobs:
         with:
           name: voice-clone-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
