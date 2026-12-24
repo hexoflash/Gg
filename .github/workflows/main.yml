@@ -1,0 +1,254 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Write app source
+        run: |
+          mkdir -p app/src/main/java/com/example/voiceclone
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "VoiceClone"
+          include ":app"
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id "com.android.application" version "8.7.3" }
+          android {
+            namespace "com.example.voiceclone"
+            compileSdk 34
+            defaultConfig {
+              applicationId "com.example.voiceclone"
+              minSdk 29
+              targetSdk 34
+              versionCode 1
+              versionName "1.0"
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Voice Clone" android:allowBackup="false"
+                android:theme="@android:style/Theme.DeviceDefault.DayNight">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|uiMode|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/voiceclone/MainActivity.java <<'EOF'
+          package com.example.voiceclone;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.media.MediaPlayer;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.webkit.MimeTypeMap;
+          import android.widget.*;
+          import org.json.JSONObject;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            interface Job { String run() throws Exception; }
+            final List<Uri> samples = new ArrayList<>();
+            LinearLayout box;
+            EditText key, name, text;
+            CheckBox consent;
+            TextView status;
+            SharedPreferences prefs;
+            File mp3;
+            MediaPlayer player;
+            boolean busy;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              prefs = getPreferences(MODE_PRIVATE);
+              mp3 = new File(getCacheDir(), "speech.mp3");
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 48, 48, 48);
+              key = field("ElevenLabs API key");
+              key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+              key.setText(prefs.getString("key", ""));
+              name = field("Name for this voice");
+              button("1. Pick audio files (1-2 minutes total)", () -> startActivityForResult(
+                  new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                      .setType("audio/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 1));
+              consent = new CheckBox(this);
+              consent.setText("This is my voice, or the speaker gave me permission to clone it.");
+              box.addView(consent);
+              button("2. Clone voice", this::cloneVoice);
+              text = field("Text to speak");
+              button("3. Speak", this::speak);
+              button("Save last MP3", this::save);
+              status = new TextView(this);
+              box.addView(status);
+              if (prefs.contains("voice")) status.setText("Your last cloned voice is ready.");
+              ScrollView scroll = new ScrollView(this);
+              scroll.addView(box);
+              setContentView(scroll);
+            }
+
+            EditText field(String hint) {
+              EditText e = new EditText(this);
+              e.setHint(hint);
+              box.addView(e);
+              return e;
+            }
+
+            void button(String label, Runnable action) {
+              Button btn = new Button(this);
+              btn.setText(label);
+              btn.setOnClickListener(v -> action.run());
+              box.addView(btn);
+            }
+
+            void say(String s) {
+              status.setText(s);
+              Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+            }
+
+            void background(Job job) {
+              if (busy) return;
+              busy = true;
+              say("Working...");
+              new Thread(() -> {
+                String result;
+                try { result = job.run(); }
+                catch (Exception e) { result = "Error: " + e.getMessage(); }
+                String msg = result;
+                runOnUiThread(() -> { busy = false; say(msg); });
+              }).start();
+            }
+
+            HttpURLConnection post(String path, String k, String type) throws IOException {
+              HttpURLConnection c = (HttpURLConnection) new URL("https://api.elevenlabs.io/v1/" + path).openConnection();
+              c.setRequestMethod("POST");
+              c.setDoOutput(true);
+              c.setRequestProperty("xi-api-key", k);
+              c.setRequestProperty("Content-Type", type);
+              return c;
+            }
+
+            static void check(HttpURLConnection c) throws IOException {
+              if (c.getResponseCode() < 300) return;
+              InputStream err = c.getErrorStream();
+              throw new IOException(c.getResponseCode() + " " + (err == null ? "" : read(err)));
+            }
+
+            static String read(InputStream in) throws IOException {
+              ByteArrayOutputStream out = new ByteArrayOutputStream();
+              copy(in, out);
+              return out.toString("UTF-8");
+            }
+
+            static void copy(InputStream in, OutputStream out) throws IOException {
+              byte[] buf = new byte[8192];
+              for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+
+            void cloneVoice() {
+              String k = key.getText().toString().trim(), n = name.getText().toString().trim();
+              if (k.isEmpty() || n.isEmpty() || samples.isEmpty() || !consent.isChecked()) {
+                say("Add your key, a name and audio, and tick the permission box.");
+                return;
+              }
+              List<Uri> files = new ArrayList<>(samples);
+              background(() -> {
+                String edge = "----" + System.nanoTime();
+                HttpURLConnection c = post("voices/add", k, "multipart/form-data; boundary=" + edge);
+                c.setChunkedStreamingMode(0);
+                try (OutputStream o = c.getOutputStream()) {
+                  o.write(("--" + edge + "\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n" + n + "\r\n").getBytes("UTF-8"));
+                  for (int i = 0; i < files.size(); i++) {
+                    String mime = getContentResolver().getType(files.get(i));
+                    String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+                    o.write(("--" + edge + "\r\nContent-Disposition: form-data; name=\"files\"; filename=\"sample" + i + "."
+                        + (ext == null ? "mp3" : ext) + "\"\r\nContent-Type: " + (mime == null ? "audio/mpeg" : mime) + "\r\n\r\n").getBytes("UTF-8"));
+                    try (InputStream in = getContentResolver().openInputStream(files.get(i))) { copy(in, o); }
+                    o.write("\r\n".getBytes());
+                  }
+                  o.write(("--" + edge + "--\r\n").getBytes());
+                }
+                check(c);
+                String id = new JSONObject(read(c.getInputStream())).getString("voice_id");
+                prefs.edit().putString("voice", id).putString("key", k).apply();
+                return "Voice cloned. Type something and tap Speak.";
+              });
+            }
+
+            void speak() {
+              String k = key.getText().toString().trim(), t = text.getText().toString().trim();
+              String id = prefs.getString("voice", null);
+              if (k.isEmpty() || t.isEmpty() || id == null) { say("Clone a voice first, then add text."); return; }
+              background(() -> {
+                HttpURLConnection c = post("text-to-speech/" + id, k, "application/json");
+                String body = new JSONObject().put("text", t).put("model_id", "eleven_multilingual_v2").toString();
+                try (OutputStream o = c.getOutputStream()) { o.write(body.getBytes("UTF-8")); }
+                check(c);
+                try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(mp3)) { copy(in, o); }
+                runOnUiThread(this::play);
+                return "Playing.";
+              });
+            }
+
+            void play() {
+              try {
+                if (player != null) player.release();
+                player = new MediaPlayer();
+                player.setDataSource(mp3.getPath());
+                player.prepare();
+                player.start();
+              } catch (IOException e) { say("Couldn't play: " + e.getMessage()); }
+            }
+
+            void save() {
+              if (!mp3.exists()) { say("Nothing to save yet."); return; }
+              startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                  .setType("audio/mpeg").putExtra(Intent.EXTRA_TITLE, "speech.mp3"), 2);
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (res != RESULT_OK || data == null) return;
+              if (req == 1) {
+                samples.clear();
+                ClipData clip = data.getClipData();
+                if (clip == null) samples.add(data.getData());
+                else for (int i = 0; i < clip.getItemCount(); i++) samples.add(clip.getItemAt(i).getUri());
+                say(samples.size() + " file(s) selected.");
+              } else {
+                try (InputStream in = new FileInputStream(mp3);
+                     OutputStream o = getContentResolver().openOutputStream(data.getData())) {
+                  copy(in, o);
+                  say("Saved.");
+                } catch (IOException e) { say("Save failed: " + e.getMessage()); }
+              }
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voice-clone-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
