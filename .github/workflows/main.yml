@@ -96,6 +96,7 @@ jobs:
           public class MainActivity extends Activity {
             interface Job { String run() throws Exception; }
             static final int RATE = 24000;
+            static final String[] MOODS = {"normal", "happy", "surprised", "angry", "scream", "sad"};
             static final String CONSENT = "I agree to let this app clone my own voice.";
             final float[] take = new float[RATE * 90];
             volatile boolean recording;
@@ -106,6 +107,7 @@ jobs:
             MediaPlayer player;
             LinearLayout box;
             TextView script, status;
+            Spinner mood;
             EditText text;
             File voice, wav;
 
@@ -116,6 +118,12 @@ jobs:
               box = new LinearLayout(this);
               box.setOrientation(LinearLayout.VERTICAL);
               box.setPadding(48, 48, 48, 48);
+              TextView tip = new TextView(this);
+              tip.setText("Pick a mood, then read the script in that mood.");
+              box.addView(tip);
+              mood = new Spinner(this);
+              mood.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, MOODS));
+              box.addView(mood);
               button("1. Start recording, then read aloud", this::startRec);
               script = new TextView(this);
               script.setTextSize(18);
@@ -130,7 +138,7 @@ jobs:
               button("Or import an MP3 that reads the script", () -> startActivityForResult(
                   new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), 1));
               text = new EditText(this);
-              text.setHint("Text to speak");
+              text.setHint("[angry] Stop it! [surprised] Wait, what?!");
               box.addView(text);
               button("3. Speak", this::speak);
               button("Save last WAV", this::save);
@@ -264,6 +272,7 @@ jobs:
               endMic();
               float[] all = Arrays.copyOf(take, count);
               String want = script.getText().toString();
+              voice = voiceFile(mood.getSelectedItem().toString());
               background(() -> verify(all, RATE, want));
             }
 
@@ -288,7 +297,7 @@ jobs:
                 o.writeObject(clip);
               }
               runOnUiThread(() -> setScript(newScript()));
-              return "Verified. Voice is ready.";
+              return "Verified. Mood saved.";
             }
 
             // Decodes MP3 and other audio files to mono samples.
@@ -352,62 +361,54 @@ jobs:
               return tts;
             }
 
+            File voiceFile(String name) { return new File(getFilesDir(), "voice-" + name + ".bin"); }
+
             void speak() {
               String t = text.getText().toString().trim();
-              if (t.isEmpty() || !voice.exists() || recording) { say("Verify your voice first, then add text."); return; }
+              String chosen = mood.getSelectedItem().toString();
+              if (t.isEmpty() || recording) { say("Type something first."); return; }
               background(() -> {
-                GenerationConfig g = new GenerationConfig();
-                try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(voice))) {
-                  g.setReferenceSampleRate(in.readInt());
-                  g.setReferenceAudio((float[]) in.readObject());
+                List<GeneratedAudio> parts = new ArrayList<>();
+                int total = 0;
+                // A tag like [angry] changes the mood part way through.
+                for (String part : t.split("(?=\\[)")) {
+                  String name = chosen, words = part;
+                  int end = part.indexOf(']');
+                  if (part.startsWith("[") && end > 0) {
+                    name = part.substring(1, end).trim().toLowerCase(Locale.US);
+                    words = part.substring(end + 1);
+                  }
+                  words = words.trim();
+                  if (words.isEmpty()) continue;
+                  if (!voiceFile(name).exists()) return "Record the " + name + " mood first.";
+                  GeneratedAudio a = generate(words, name);
+                  parts.add(a);
+                  total += a.getSamples().length;
                 }
-                // This library version can miss the end of speech and run on into noise, so cap the length.
-                int words = t.split("\\s+").length;
-                Map<String, String> extra = new HashMap<>();
-                extra.put("max_frames", String.valueOf(Math.min(500, (int) ((words / 2.2 + 2) * 12.5))));
-                extra.put("frames_after_eos", words <= 4 ? "5" : "3");
-                g.setExtra(extra);
-                if (!tts().generateWithConfig(t.matches("(?s).*[.!?]") ? t : t + ".", g).save(wav.getPath())) return "Couldn't write the audio.";
+                if (parts.isEmpty()) return "Type something first.";
+                float[] all = new float[total];
+                int at = 0;
+                for (GeneratedAudio a : parts) {
+                  System.arraycopy(a.getSamples(), 0, all, at, a.getSamples().length);
+                  at += a.getSamples().length;
+                }
+                if (!new GeneratedAudio(all, parts.get(0).getSampleRate()).save(wav.getPath())) return "Couldn't write the audio.";
                 runOnUiThread(this::play);
                 return "Playing.";
               });
             }
 
-            void play() {
-              try {
-                if (player != null) player.release();
-                player = new MediaPlayer();
-                player.setDataSource(wav.getPath());
-                player.prepare();
-                player.start();
-              } catch (IOException e) { say("Couldn't play: " + e.getMessage()); }
-            }
-
-            void save() {
-              if (!wav.exists()) { say("Nothing to save yet."); return; }
-              startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                  .setType("audio/wav").putExtra(Intent.EXTRA_TITLE, "speech.wav"), 2);
-            }
-
-            @Override protected void onActivityResult(int req, int res, Intent data) {
-              if (res != RESULT_OK || data == null) return;
-              Uri uri = data.getData();
-              if (req == 1) {
-                String want = script.getText().toString();
-                background(() -> importFile(uri, want));
-                return;
+            GeneratedAudio generate(String words, String name) throws Exception {
+              GenerationConfig g = new GenerationConfig();
+              try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(voiceFile(name)))) {
+                g.setReferenceSampleRate(in.readInt());
+                g.setReferenceAudio((float[]) in.readObject());
               }
-              try (InputStream in = new FileInputStream(wav); OutputStream o = getContentResolver().openOutputStream(uri)) {
-                byte[] buf = new byte[8192];
-                for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
-                say("Saved.");
-              } catch (IOException e) { say("Save failed: " + e.getMessage()); }
-            }
-          }
-          EOF
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: voice-clone-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 3
+              // Cap the length so a missed ending cannot run on into noise.
+              int n = words.split("\\s+").length;
+              Map<String, String> extra = new HashMap<>();
+              extra.put("max_frames", String.valueOf(Math.min(500, (int) ((n / 1.8 + 2.5) * 12.5))));
+              extra.put("frames_after_eos", n <= 4 ? "5" : "3");
+              g.setExtra(extra);
+              GeneratedAudio a = tts().generateWithConfig(words.matches("(?s).*[.!?]") ? words : words + ".", g);
+              // Angry and screaming parts play louder th
