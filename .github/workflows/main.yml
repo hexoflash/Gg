@@ -79,19 +79,24 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
           import android.content.Intent;
+          import android.net.Uri;
           import android.content.pm.PackageManager;
           import android.media.*;
           import android.os.Bundle;
           import android.widget.*;
           import com.k2fsa.sherpa.onnx.*;
           import java.io.*;
+          import java.nio.*;
           import java.security.SecureRandom;
           import java.util.*;
 
           public class MainActivity extends Activity {
             interface Job { String run() throws Exception; }
             static final int RATE = 24000;
+            static final String CONSENT = "I agree to let this app clone my own voice.";
             final float[] take = new float[RATE * 90];
             volatile boolean recording;
             volatile int count;
@@ -114,9 +119,16 @@ jobs:
               button("1. Start recording, then read aloud", this::startRec);
               script = new TextView(this);
               script.setTextSize(18);
-              script.setText(newScript());
+              script.setTextIsSelectable(true);
+              setScript(getPreferences(MODE_PRIVATE).getString("script", newScript()));
               box.addView(script);
+              button("Copy script", () -> {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("script", script.getText()));
+                say("Copied.");
+              });
               button("2. Stop and verify", this::stopRec);
+              button("Or import an MP3 that reads the script", () -> startActivityForResult(
+                  new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), 1));
               text = new EditText(this);
               text.setHint("Text to speak");
               box.addView(text);
@@ -161,14 +173,14 @@ jobs:
 
             static String newScript() {
               Random r = new SecureRandom();
-              String colors = "red blue green yellow purple orange silver black white pink";
+              String colors = "red blue green yellow purple brown silver black white pink";
               StringBuilder s = new StringBuilder();
               for (int i = 0; i < 6; i++)
                 s.append("The " + pick(r, colors) + " " + pick(r, "tiger rabbit falcon turtle monkey dolphin badger camel parrot wolf")
                     + " " + pick(r, "carried painted followed dropped found watched pushed borrowed washed counted")
                     + " a " + pick(r, colors) + " " + pick(r, "ladder pillow bucket guitar basket candle hammer blanket kettle mirror")
                     + " near the " + pick(r, "river garden market station library bridge harbor kitchen school forest") + ".\n");
-              return s + "I agree to let this app clone my own voice.";
+              return s + CONSENT;
             }
 
             static String[] words(String s) {
@@ -221,7 +233,7 @@ jobs:
             }
 
             // Speech recognition runs on the phone (Whisper), in pieces under 30 seconds.
-            String hear(float[] s) {
+            String hear(float[] s, int rate) {
               OfflineRecognizerConfig c = new OfflineRecognizerConfig();
               OfflineModelConfig m = c.getModelConfig();
               m.getWhisper().setEncoder("whisper/tiny.en-encoder.int8.onnx");
@@ -231,9 +243,9 @@ jobs:
               m.setNumThreads(4);
               OfflineRecognizer rec = new OfflineRecognizer(getAssets(), c);
               StringBuilder out = new StringBuilder();
-              for (int i = 0; i < s.length; i += RATE * 28) {
+              for (int i = 0; i < s.length; i += rate * 28) {
                 OfflineStream st = rec.createStream();
-                st.acceptWaveform(Arrays.copyOfRange(s, i, Math.min(s.length, i + RATE * 28)), RATE);
+                st.acceptWaveform(Arrays.copyOfRange(s, i, Math.min(s.length, i + rate * 28)), rate);
                 rec.decode(st);
                 out.append(rec.getResult(st).getText()).append(' ');
                 st.release();
@@ -242,24 +254,85 @@ jobs:
               return out.toString();
             }
 
+            void setScript(String s) {
+              script.setText(s);
+              getPreferences(MODE_PRIVATE).edit().putString("script", s).apply();
+            }
+
             void stopRec() {
               if (!recording) return;
               endMic();
               float[] all = Arrays.copyOf(take, count);
               String want = script.getText().toString();
-              background(() -> {
-                if (tts != null) { tts.release(); tts = null; }
-                // The clip used for cloning is checked on its own, so other audio cannot be slipped in.
-                float[] clip = Arrays.copyOf(all, Math.min(all.length, RATE * 10));
-                String[] exp = words(want), full = words(hear(all)), head = words(hear(clip));
-                int whole = 100 * common(exp, full) / Math.max(exp.length, full.length);
-                int start = 100 * common(exp, head) / head.length;
-                runOnUiThread(() -> script.setText(newScript()));
-                if (whole < 80 || start < 80 || head.length < 8)
-                  return "Declined: words didn't match (" + whole + "%). Read the new script.";
-                try (ObjectOutputStream o = new ObjectOutputStream(new FileOutputStream(voice))) { o.writeObject(clip); }
-                return "Verified. Your voice is ready.";
-              });
+              background(() -> verify(all, RATE, want));
+            }
+
+            // One check for both a live reading and an imported file.
+            String verify(float[] all, int rate, String want) throws Exception {
+              if (tts != null) { tts.release(); tts = null; }
+              float peak = 0;
+              for (float v : all) peak = Math.max(peak, Math.abs(v));
+              int from = 0;
+              while (from < all.length && Math.abs(all[from]) <= peak * 0.05f) from++;
+              // The clip used for cloning is checked on its own, so other audio cannot be slipped in.
+              float[] clip = Arrays.copyOfRange(all, from, Math.min(all.length, from + rate * 10));
+              String[] exp = words(want), full = words(hear(all, rate)), head = words(hear(clip, rate)), ok = words(CONSENT);
+              String[] tail = Arrays.copyOfRange(full, Math.max(0, full.length - 16), full.length);
+              int whole = 100 * common(exp, full) / Math.max(exp.length, full.length);
+              if (whole < 80 || head.length < 8 || 100 * common(exp, head) / head.length < 80)
+                return "Declined: words didn't match the script (" + whole + "%).";
+              if (common(ok, tail) < ok.length - 2) return "Declined: the consent sentence wasn't heard.";
+              for (int i = 0; i < clip.length; i++) clip[i] *= Math.min(8f, 0.9f / peak);
+              try (ObjectOutputStream o = new ObjectOutputStream(new FileOutputStream(voice))) {
+                o.writeInt(rate);
+                o.writeObject(clip);
+              }
+              runOnUiThread(() -> setScript(newScript()));
+              return "Verified. Voice is ready.";
+            }
+
+            // Decodes MP3 and other audio files to mono samples.
+            String importFile(Uri uri, String want) throws Exception {
+              MediaExtractor x = new MediaExtractor();
+              x.setDataSource(this, uri, null);
+              MediaFormat f = x.getTrackFormat(0);
+              x.selectTrack(0);
+              MediaCodec codec = MediaCodec.createDecoderByType(f.getString(MediaFormat.KEY_MIME));
+              codec.configure(f, null, null, 0);
+              codec.start();
+              int rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE), channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT), n = 0;
+              float[] pcm = new float[48000 * 90];
+              MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+              boolean fed = false, done = false;
+              while (!done && n < pcm.length) {
+                int i = fed ? -1 : codec.dequeueInputBuffer(10000);
+                if (i >= 0) {
+                  int size = x.readSampleData(codec.getInputBuffer(i), 0);
+                  fed = size < 0;
+                  codec.queueInputBuffer(i, 0, Math.max(size, 0), fed ? 0 : x.getSampleTime(), fed ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
+                  if (!fed) x.advance();
+                }
+                int o = codec.dequeueOutputBuffer(info, 10000);
+                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                  rate = codec.getOutputFormat().getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                  channels = codec.getOutputFormat().getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                } else if (o >= 0) {
+                  ByteBuffer b = codec.getOutputBuffer(o);
+                  b.position(info.offset);
+                  b.limit(info.offset + info.size);
+                  ShortBuffer s = b.order(ByteOrder.nativeOrder()).asShortBuffer();
+                  while (s.remaining() >= channels && n < pcm.length) {
+                    float sum = 0;
+                    for (int c = 0; c < channels; c++) sum += s.get();
+                    pcm[n++] = sum / channels / 32768f;
+                  }
+                  codec.releaseOutputBuffer(o, false);
+                  done = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                }
+              }
+              codec.release();
+              x.release();
+              return verify(Arrays.copyOf(pcm, n), rate, want);
             }
 
             OfflineTts tts() {
@@ -285,10 +358,16 @@ jobs:
               background(() -> {
                 GenerationConfig g = new GenerationConfig();
                 try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(voice))) {
+                  g.setReferenceSampleRate(in.readInt());
                   g.setReferenceAudio((float[]) in.readObject());
                 }
-                g.setReferenceSampleRate(RATE);
-                if (!tts().generateWithConfig(t, g).save(wav.getPath())) return "Couldn't write the audio.";
+                // This library version can miss the end of speech and run on into noise, so cap the length.
+                int words = t.split("\\s+").length;
+                Map<String, String> extra = new HashMap<>();
+                extra.put("max_frames", String.valueOf(Math.min(500, (int) ((words / 2.2 + 2) * 12.5))));
+                extra.put("frames_after_eos", words <= 4 ? "5" : "3");
+                g.setExtra(extra);
+                if (!tts().generateWithConfig(t.matches("(?s).*[.!?]") ? t : t + ".", g).save(wav.getPath())) return "Couldn't write the audio.";
                 runOnUiThread(this::play);
                 return "Playing.";
               });
@@ -311,9 +390,14 @@ jobs:
             }
 
             @Override protected void onActivityResult(int req, int res, Intent data) {
-              if (req != 2 || res != RESULT_OK || data == null) return;
-              try (InputStream in = new FileInputStream(wav);
-                   OutputStream o = getContentResolver().openOutputStream(data.getData())) {
+              if (res != RESULT_OK || data == null) return;
+              Uri uri = data.getData();
+              if (req == 1) {
+                String want = script.getText().toString();
+                background(() -> importFile(uri, want));
+                return;
+              }
+              try (InputStream in = new FileInputStream(wav); OutputStream o = getContentResolver().openOutputStream(uri)) {
                 byte[] buf = new byte[8192];
                 for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
                 say("Saved.");
