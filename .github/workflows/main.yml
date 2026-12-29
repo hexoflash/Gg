@@ -59,11 +59,31 @@ jobs:
             implementation "org.jetbrains.kotlin:kotlin-stdlib:2.1.20"
           }
           EOF
+          mkdir -p app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/drawable/ic_bg.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+            <gradient android:startColor="#0D9488" android:endColor="#4F46E5" android:angle="45"/>
+          </shape>
+          EOF
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FFFFFF" android:pathData="M54,29a10,10 0 0 1 10,10v13a10,10 0 0 1 -20,0V39a10,10 0 0 1 10,-10z"/>
+            <path android:fillColor="#00000000" android:strokeColor="#FFFFFF" android:strokeWidth="4.5"
+                android:strokeLineCap="round" android:pathData="M37,52a17,17 0 0 0 34,0 M54,69v9 M45,78h18"/>
+          </vector>
+          EOF
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@drawable/ic_bg"/>
+            <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-            <application android:label="Voice Clone" android:allowBackup="false"
-                android:theme="@android:style/Theme.DeviceDefault.DayNight">
+            <application android:label="Voice Clone" android:icon="@mipmap/ic_launcher" android:allowBackup="false"
+                android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true"
                   android:configChanges="orientation|screenSize|uiMode|keyboardHidden">
                 <intent-filter>
@@ -84,6 +104,8 @@ jobs:
           import android.content.Intent;
           import android.net.Uri;
           import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
           import android.media.*;
           import android.os.Bundle;
           import android.widget.*;
@@ -107,53 +129,124 @@ jobs:
             MediaPlayer player;
             LinearLayout box;
             TextView script, status;
-            Spinner mood;
+            String mood = "normal";
             EditText text;
             File voice, wav;
 
+            static final int BG = 0xFF0F172A, CARD = 0xFF1E293B, FIELD = 0xFF334155, ACCENT = 0xFF0D9488,
+                RECORD = 0xFFDC2626, MUTED = 0xFF94A3B8;
+            final List<Button> chips = new ArrayList<>();
+
             @Override protected void onCreate(Bundle b) {
               super.onCreate(b);
-              voice = new File(getFilesDir(), "voice.bin");
               wav = new File(getCacheDir(), "speech.wav");
-              box = new LinearLayout(this);
-              box.setOrientation(LinearLayout.VERTICAL);
-              box.setPadding(48, 48, 48, 48);
-              TextView tip = new TextView(this);
-              tip.setText("Pick a mood, then read the script in that mood.");
-              box.addView(tip);
-              mood = new Spinner(this);
-              mood.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, MOODS));
-              box.addView(mood);
-              button("1. Start recording, then read aloud", this::startRec);
-              script = new TextView(this);
-              script.setTextSize(18);
+              getWindow().setStatusBarColor(BG);
+              getWindow().setNavigationBarColor(BG);
+              LinearLayout page = new LinearLayout(this);
+              page.setOrientation(LinearLayout.VERTICAL);
+              page.setPadding(dp(16), dp(20), dp(16), dp(32));
+              box = page;
+              label("Voice Clone", 30, Color.WHITE);
+              label("Runs on your phone. Nothing is uploaded.", 14, MUTED);
+
+              card(page, "1  Pick a mood");
+              LinearLayout row = new LinearLayout(this);
+              for (String m : MOODS) {
+                Button chip = new Button(this);
+                chip.setAllCaps(false);
+                chip.setTextColor(Color.WHITE);
+                chip.setOnClickListener(v -> { mood = m; paint(); });
+                chips.add(chip);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(44));
+                lp.rightMargin = dp(8);
+                row.addView(chip, lp);
+              }
+              HorizontalScrollView moods = new HorizontalScrollView(this);
+              moods.addView(row);
+              box.addView(moods);
+              paint();
+
+              card(page, "2  Read this in that mood");
+              script = label("", 17, Color.WHITE);
               script.setTextIsSelectable(true);
               setScript(getPreferences(MODE_PRIVATE).getString("script", newScript()));
-              box.addView(script);
-              button("Copy script", () -> {
+              button("Start recording", RECORD, this::startRec);
+              button("Stop and verify", ACCENT, this::stopRec);
+              button("Copy script", FIELD, () -> {
                 getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("script", script.getText()));
                 say("Copied.");
               });
-              button("2. Stop and verify", this::stopRec);
-              button("Or import an MP3 that reads the script", () -> startActivityForResult(
+              button("Import an MP3 of this script", FIELD, () -> startActivityForResult(
                   new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), 1));
+
+              card(page, "3  Make it talk");
               text = new EditText(this);
               text.setHint("[angry] Stop it! [surprised] Wait, what?!");
+              text.setHintTextColor(MUTED);
+              text.setTextColor(Color.WHITE);
+              text.setMinLines(3);
+              text.setGravity(android.view.Gravity.TOP);
+              text.setPadding(dp(12), dp(12), dp(12), dp(12));
+              text.setBackground(round(FIELD));
               box.addView(text);
-              button("3. Speak", this::speak);
-              button("Save last WAV", this::save);
-              status = new TextView(this);
-              box.addView(status);
-              ScrollView s = new ScrollView(this);
-              s.addView(box);
-              setContentView(s);
+              button("Speak", ACCENT, this::speak);
+              button("Save last WAV", FIELD, this::save);
+
+              box = page;
+              status = label("", 15, MUTED);
+              ScrollView scroll = new ScrollView(this);
+              scroll.setBackgroundColor(BG);
+              scroll.addView(page);
+              setContentView(scroll);
             }
 
-            void button(String label, Runnable action) {
+            int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+            GradientDrawable round(int color) {
+              GradientDrawable d = new GradientDrawable();
+              d.setColor(color);
+              d.setCornerRadius(dp(14));
+              return d;
+            }
+
+            TextView label(String value, int size, int color) {
+              TextView t = new TextView(this);
+              t.setText(value);
+              t.setTextSize(size);
+              t.setTextColor(color);
+              t.setPadding(0, dp(4), 0, dp(4));
+              box.addView(t);
+              return t;
+            }
+
+            void card(LinearLayout page, String title) {
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(dp(16), dp(12), dp(16), dp(16));
+              box.setBackground(round(CARD));
+              LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+              lp.topMargin = dp(14);
+              page.addView(box, lp);
+              label(title, 16, 0xFF5EEAD4);
+            }
+
+            void paint() {
+              for (int i = 0; i < MOODS.length; i++) {
+                chips.get(i).setText(voiceFile(MOODS[i]).exists() ? MOODS[i] + " \u2713" : MOODS[i]);
+                chips.get(i).setBackground(round(MOODS[i].equals(mood) ? ACCENT : FIELD));
+              }
+            }
+
+            void button(String name, int color, Runnable action) {
               Button btn = new Button(this);
-              btn.setText(label);
+              btn.setText(name);
+              btn.setAllCaps(false);
+              btn.setTextColor(Color.WHITE);
+              btn.setBackground(round(color));
               btn.setOnClickListener(v -> action.run());
-              box.addView(btn);
+              LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(52));
+              lp.topMargin = dp(10);
+              box.addView(btn, lp);
             }
 
             void say(String s) {
@@ -183,7 +276,7 @@ jobs:
               Random r = new SecureRandom();
               String colors = "red blue green yellow purple brown silver black white pink";
               StringBuilder s = new StringBuilder();
-              for (int i = 0; i < 6; i++)
+              for (int i = 0; i < 12; i++)
                 s.append("The " + pick(r, colors) + " " + pick(r, "tiger rabbit falcon turtle monkey dolphin badger camel parrot wolf")
                     + " " + pick(r, "carried painted followed dropped found watched pushed borrowed washed counted")
                     + " a " + pick(r, colors) + " " + pick(r, "ladder pillow bucket guitar basket candle hammer blanket kettle mirror")
@@ -272,7 +365,7 @@ jobs:
               endMic();
               float[] all = Arrays.copyOf(take, count);
               String want = script.getText().toString();
-              voice = voiceFile(mood.getSelectedItem().toString());
+              voice = voiceFile(mood);
               background(() -> verify(all, RATE, want));
             }
 
@@ -284,11 +377,11 @@ jobs:
               int from = 0;
               while (from < all.length && Math.abs(all[from]) <= peak * 0.05f) from++;
               // The clip used for cloning is checked on its own, so other audio cannot be slipped in.
-              float[] clip = Arrays.copyOfRange(all, from, Math.min(all.length, from + rate * 10));
+              float[] clip = Arrays.copyOfRange(all, from, Math.min(all.length, from + rate * 20));
               String[] exp = words(want), full = words(hear(all, rate)), head = words(hear(clip, rate)), ok = words(CONSENT);
               String[] tail = Arrays.copyOfRange(full, Math.max(0, full.length - 16), full.length);
               int whole = 100 * common(exp, full) / Math.max(exp.length, full.length);
-              if (whole < 80 || head.length < 8 || 100 * common(exp, head) / head.length < 80)
+              if (whole < 80 || head.length < 20 || 100 * common(exp, head) / head.length < 200)
                 return "Declined: words didn't match the script (" + whole + "%).";
               if (common(ok, tail) < ok.length - 2) return "Declined: the consent sentence wasn't heard.";
               for (int i = 0; i < clip.length; i++) clip[i] *= Math.min(8f, 0.9f / peak);
@@ -296,7 +389,7 @@ jobs:
                 o.writeInt(rate);
                 o.writeObject(clip);
               }
-              runOnUiThread(() -> setScript(newScript()));
+              runOnUiThread(() -> { setScript(newScript()); paint(); });
               return "Verified. Mood saved.";
             }
 
@@ -325,90 +418,4 @@ jobs:
                 if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                   rate = codec.getOutputFormat().getInteger(MediaFormat.KEY_SAMPLE_RATE);
                   channels = codec.getOutputFormat().getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-                } else if (o >= 0) {
-                  ByteBuffer b = codec.getOutputBuffer(o);
-                  b.position(info.offset);
-                  b.limit(info.offset + info.size);
-                  ShortBuffer s = b.order(ByteOrder.nativeOrder()).asShortBuffer();
-                  while (s.remaining() >= channels && n < pcm.length) {
-                    float sum = 0;
-                    for (int c = 0; c < channels; c++) sum += s.get();
-                    pcm[n++] = sum / channels / 32768f;
-                  }
-                  codec.releaseOutputBuffer(o, false);
-                  done = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-                }
-              }
-              codec.release();
-              x.release();
-              return verify(Arrays.copyOf(pcm, n), rate, want);
-            }
-
-            OfflineTts tts() {
-              if (tts == null) {
-                OfflineTtsConfig c = new OfflineTtsConfig();
-                OfflineTtsPocketModelConfig p = c.getModel().getPocket();
-                p.setLmFlow("pocket/lm_flow.int8.onnx");
-                p.setLmMain("pocket/lm_main.int8.onnx");
-                p.setEncoder("pocket/encoder.onnx");
-                p.setDecoder("pocket/decoder.int8.onnx");
-                p.setTextConditioner("pocket/text_conditioner.onnx");
-                p.setVocabJson("pocket/vocab.json");
-                p.setTokenScoresJson("pocket/token_scores.json");
-                c.getModel().setNumThreads(4);
-                tts = new OfflineTts(getAssets(), c);
-              }
-              return tts;
-            }
-
-            File voiceFile(String name) { return new File(getFilesDir(), "voice-" + name + ".bin"); }
-
-            void speak() {
-              String t = text.getText().toString().trim();
-              String chosen = mood.getSelectedItem().toString();
-              if (t.isEmpty() || recording) { say("Type something first."); return; }
-              background(() -> {
-                List<GeneratedAudio> parts = new ArrayList<>();
-                int total = 0;
-                // A tag like [angry] changes the mood part way through.
-                for (String part : t.split("(?=\\[)")) {
-                  String name = chosen, words = part;
-                  int end = part.indexOf(']');
-                  if (part.startsWith("[") && end > 0) {
-                    name = part.substring(1, end).trim().toLowerCase(Locale.US);
-                    words = part.substring(end + 1);
-                  }
-                  words = words.trim();
-                  if (words.isEmpty()) continue;
-                  if (!voiceFile(name).exists()) return "Record the " + name + " mood first.";
-                  GeneratedAudio a = generate(words, name);
-                  parts.add(a);
-                  total += a.getSamples().length;
-                }
-                if (parts.isEmpty()) return "Type something first.";
-                float[] all = new float[total];
-                int at = 0;
-                for (GeneratedAudio a : parts) {
-                  System.arraycopy(a.getSamples(), 0, all, at, a.getSamples().length);
-                  at += a.getSamples().length;
-                }
-                if (!new GeneratedAudio(all, parts.get(0).getSampleRate()).save(wav.getPath())) return "Couldn't write the audio.";
-                runOnUiThread(this::play);
-                return "Playing.";
-              });
-            }
-
-            GeneratedAudio generate(String words, String name) throws Exception {
-              GenerationConfig g = new GenerationConfig();
-              try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(voiceFile(name)))) {
-                g.setReferenceSampleRate(in.readInt());
-                g.setReferenceAudio((float[]) in.readObject());
-              }
-              // Cap the length so a missed ending cannot run on into noise.
-              int n = words.split("\\s+").length;
-              Map<String, String> extra = new HashMap<>();
-              extra.put("max_frames", String.valueOf(Math.min(500, (int) ((n / 1.8 + 2.5) * 12.5))));
-              extra.put("frames_after_eos", n <= 4 ? "5" : "3");
-              g.setExtra(extra);
-              GeneratedAudio a = tts().generateWithConfig(words.matches("(?s).*[.!?]") ? words : words + ".", g);
-              // Angry and screaming parts play louder th
+         
